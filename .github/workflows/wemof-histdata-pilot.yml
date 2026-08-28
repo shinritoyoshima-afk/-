@@ -1,0 +1,112 @@
+name: WEMOF HistData pilot
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch-usdjpy-ticks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install downloader dependencies
+        run: python -m pip install --disable-pip-version-check requests beautifulsoup4 pandas
+
+      - name: Download one month of free USDJPY synchronized Bid/Ask ticks
+        shell: bash
+        run: |
+          cat > /tmp/fetch_histdata.py <<'PY'
+          import hashlib
+          import json
+          import os
+          import zipfile
+          from pathlib import Path
+          import requests
+          from bs4 import BeautifulSoup
+
+          pair = 'usdjpy'
+          year = 2024
+          month = 1
+          referer = (
+              'https://www.histdata.com/download-free-forex-historical-data/'
+              f'?/ascii/tick-data-quotes/{pair}/{year}/{month}'
+          )
+          session = requests.Session()
+          session.headers.update({
+              'User-Agent': 'Mozilla/5.0 WEMOF-research/0.1',
+              'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          })
+          page = session.get(referer, timeout=60)
+          page.raise_for_status()
+          soup = BeautifulSoup(page.content, 'html.parser')
+          form = soup.find('form', {'id': 'file_down'}) or soup.find('form', {'name': 'file_down'})
+          if form is None:
+              raise RuntimeError('HistData download form not found')
+          fields = {}
+          for key in ['tk', 'date', 'datemonth', 'platform', 'timeframe', 'fxpair']:
+              node = form.find('input', {'id': key}) or form.find('input', {'name': key})
+              if node is None or not node.get('value'):
+                  raise RuntimeError(f'Missing HistData form field: {key}')
+              fields[key] = node['value']
+          headers = {
+              'Referer': referer,
+              'Origin': 'https://www.histdata.com',
+              'Content-Type': 'application/x-www-form-urlencoded',
+          }
+          r = session.post('https://www.histdata.com/get.php', data=fields, headers=headers, timeout=180)
+          r.raise_for_status()
+          if not r.content:
+              raise RuntimeError('Empty HistData response')
+
+          out = Path('artifact')
+          out.mkdir(exist_ok=True)
+          zip_path = out / 'HISTDATA_USDJPY_T_202401.zip'
+          zip_path.write_bytes(r.content)
+          if not zipfile.is_zipfile(zip_path):
+              raise RuntimeError(f'Response is not a ZIP: content-type={r.headers.get("content-type")} bytes={len(r.content)}')
+          with zipfile.ZipFile(zip_path) as zf:
+              names = zf.namelist()
+              csvs = [n for n in names if n.lower().endswith('.csv')]
+              if not csvs:
+                  raise RuntimeError(f'No CSV in archive: {names}')
+              info = zf.getinfo(csvs[0])
+              sample = zf.read(csvs[0])[:1000].decode('ascii', errors='replace')
+
+          sha = hashlib.sha256(r.content).hexdigest()
+          meta = {
+              'source': 'HistData.com free Generic ASCII tick data',
+              'pair': pair.upper(),
+              'year': year,
+              'month': month,
+              'referer': referer,
+              'form_fields': {k: ('<redacted-token>' if k == 'tk' else v) for k,v in fields.items()},
+              'archive_bytes': len(r.content),
+              'archive_sha256': sha,
+              'csv_filename': csvs[0],
+              'csv_uncompressed_bytes': info.file_size,
+              'zip_members': names,
+              'sample': sample,
+              'timezone_note': 'HistData Generic ASCII timestamps are fixed EST (UTC-5), no DST adjustment.',
+          }
+          (out / 'metadata.json').write_text(json.dumps(meta, indent=2), encoding='utf-8')
+          print(json.dumps({k:v for k,v in meta.items() if k not in {'sample','form_fields'}}, indent=2))
+          print(sample[:500])
+          PY
+          python /tmp/fetch_histdata.py
+
+      - name: Upload tick archive and provenance
+        uses: actions/upload-artifact@v4
+        with:
+          name: histdata-usdjpy-ticks-2024-01
+          path: artifact/
+          compression-level: 0
+          retention-days: 3
+          if-no-files-found: error
